@@ -253,7 +253,7 @@ dialog::backdrop { background: rgba(10, 12, 25, .55); }
 .tabs button { white-space: nowrap; }
 .count {
   font-style: normal; font-size: .72rem; font-weight: 600; color: var(--muted);
-  background: var(--surface-2); padding: 1px 8px; border-radius: 999px; margin-left: 6px;
+  background: var(--surface-2); padding: 1px 8px; border-radius: 999px; margin-inline-start: 6px;
 }
 .badge.partial { background: var(--warn-soft); color: var(--warn); }
 .badge.absent { background: var(--bad-soft); color: var(--bad); }

@@ -121,7 +121,9 @@ function fmtDM(iso) { const d = fromISO(iso); return `${d.getDate()} ${monthName
 const fmtFull = iso => `${fmtDate(iso)} ${iso.slice(0, 4)}`;
 function isOverdue(s) {
   const td = todayISO();
-  return s.status === 'scheduled' && (s.date < td || (s.date === td && toMin(endTime(s.start, s.duration)) <= toMin(nowHM())));
+  // Compare against the real end (start + duration), not the wrapped clock time,
+  // so a late-night lesson is not flagged before it starts.
+  return s.status === 'scheduled' && (s.date < td || (s.date === td && toMin(s.start) + Math.round((+s.duration || 0) * 60) <= toMin(nowHM())));
 }
 function periodRange(p) {
   const n = new Date(), y = n.getFullYear(), m = n.getMonth();
@@ -496,6 +498,7 @@ views.student = () => {
     <div class="row">
       <button class="btn" data-action="add-session" data-student="${st.id}">+ ${t('Lesson')}</button>
       <button class="btn ghost" data-action="add-assessment" data-student="${st.id}" data-type="quiz">+ ${t('Grade')}</button>
+      <button class="btn ghost" data-action="whatsapp" data-id="${st.id}">${t('WhatsApp')}</button>
       ${x.outstanding ? `<button class="btn ghost" data-action="payall" data-id="${st.id}">${t('Collect {x}', { x: money(x.outstanding) })}</button>` : ''}
       <button class="btn ghost" data-action="edit-student" data-id="${st.id}">${t('Edit')}</button>
     </div>
@@ -513,8 +516,8 @@ views.student = () => {
     <div class="card"><h2 class="mb-s">${t('Details')}</h2>
       <dl class="details">
         <dt>${t('Next lesson')}</dt><dd>${next ? `${t('{d} at {time}', { d: fmtDate(next.date), time: next.start })} — ${esc(sessionLabel(next))}` : t('Nothing booked')}</dd>
-        <dt>${t('Phone')}</dt><dd dir="ltr">${esc(st.phone || '—')}</dd>
-        <dt>${t('Parent phone')}</dt><dd dir="ltr">${esc(st.parentPhone || '—')}</dd>
+        <dt>${t('Phone')}</dt><dd dir="ltr">${st.phone ? `<a href="tel:${esc(st.phone)}">${esc(st.phone)}</a>` : '—'}</dd>
+        <dt>${t('Parent phone')}</dt><dd dir="ltr">${st.parentPhone ? `<a href="tel:${esc(st.parentPhone)}">${esc(st.parentPhone)}</a>` : '—'}</dd>
         <dt>${t('Level')}</dt><dd>${esc(st.level || '—')}</dd>
         <dt>${t('Notes')}</dt><dd>${esc(st.notes || '—')}</dd>
       </dl>
@@ -728,7 +731,7 @@ views.billing = () => {
     ${owedRows.length ? `<div class="table-wrap"><table>
       <thead><tr><th>${t('Student')}</th><th class="num">${t('Unpaid lessons')}</th><th class="num">${t('Hours')}</th><th class="num">${t('Amount')}</th><th></th></tr></thead>
       <tbody>${owedRows.map(x => `<tr><td><span class="dot" style="--c:${x.st.color}"></span>${esc(x.st.name)}</td><td class="num">${x.n}</td><td class="num">${hrs(x.h)}</td><td class="num"><b>${money(x.total)}</b></td>
-        <td class="num"><button class="btn sm" data-action="payall" data-id="${x.st.id}">${t('Record payment')}</button></td></tr>`).join('')}</tbody>
+        <td class="num"><button class="btn sm" data-action="payall" data-id="${x.st.id}">${t('Record payment')}</button><button class="btn sm ghost" data-action="whatsapp" data-id="${x.st.id}">${t('WhatsApp')}</button></td></tr>`).join('')}</tbody>
     </table></div>` : `<p class="empty-note">${t('Everyone is paid up.')} 🎉</p>`}
   </div>
   <div class="card">
@@ -773,6 +776,7 @@ views.settings = () => {
       <div class="fields">
         <div class="field"><label for="cur">${t('Currency')}</label><input type="text" dir="auto" id="cur" name="currency" value="${esc(s.currency)}" maxlength="6" required></div>
         <div class="field"><label for="dd">${t('Default lesson length (h)')}</label><input type="text" inputmode="decimal" data-num id="dd" name="defaultDuration" value="${s.defaultDuration}" min="0.25" step="0.25"></div>
+        <div class="field"><label for="wcc">${t('WhatsApp country code')}</label><input type="text" dir="ltr" id="wcc" name="whatsappCode" value="${esc(s.whatsappCode || '20')}" maxlength="4" placeholder="${t('e.g. 20 for Egypt')}"></div>
       </div>
       <div class="field"><label for="wsd">${t('Week starts on')}</label>
         <select id="wsd" name="weekStart">${optionsHtml([[6, dayName(6)], [0, dayName(0)], [1, dayName(1)]], s.weekStart)}</select></div>
@@ -907,6 +911,7 @@ function sessionForm(existing, preset = {}) {
         return { studentId: r.dataset.row, rate: +r.querySelector('[data-rate]').value || 0, present, paid: done && present && r.querySelector('[data-paid]').checked };
       });
       if (!attendees.length) { toast(t('Choose at least one student')); return false; }
+      if (!(+fd.duration >= 0.25 && +fd.duration <= 12)) { toast(t('Duration must be between 0.25 and 12 hours')); return false; }
       const data = { date: fd.date, start: fd.start, duration: +fd.duration, status: fd.status, groupId: fd.groupId || null, notes: (fd.notes || '').trim(), attendees };
       const clash = data.status !== 'cancelled' && state.sessions.find(x => x !== existing && x.status !== 'cancelled' && x.date === data.date &&
         toMin(data.start) < toMin(x.start) + x.duration * 60 && toMin(x.start) < toMin(data.start) + data.duration * 60);
@@ -1097,6 +1102,51 @@ function assessmentForm(existing, preset = {}) {
   upd();
 }
 
+/* ---------- WhatsApp messaging ----------
+ * Opens the teacher's own WhatsApp with a prefilled message (wa.me click-to-chat),
+ * so parent notifications cost nothing. Local numbers are normalised with the
+ * country code from Settings. */
+function waNumber(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (!d) return null;
+  if (d.startsWith('00')) d = d.slice(2);
+  const cc = String(state.settings.whatsappCode || '20').replace(/\D/g, '') || '20';
+  if (d.startsWith('0')) d = cc + d.slice(1);
+  else if (d.length <= 10) d = cc + d;
+  return d.length >= 8 ? d : null;
+}
+const waLink = (raw, text) => { const n = waNumber(raw); return n ? `https://wa.me/${n}${text ? `?text=${encodeURIComponent(text)}` : ''}` : null; };
+function waForm(st) {
+  const nums = [['student', st.phone, t('Student')], ['parent', st.parentPhone, t('Parent')]].filter(x => String(x[1] || '').trim());
+  if (!nums.length) { toast(t('Add a phone number for this student first')); return; }
+  const x = studentStats(st.id);
+  const lessons = allLines().filter(l => l.a.studentId === st.id);
+  const next = sortSessions(lessons.filter(l => l.s.status === 'scheduled' && !isOverdue(l.s)).map(l => l.s))[0];
+  const templates = [];
+  if (x.outstanding > 0) templates.push(['pay', t('Payment reminder'), t('Hello! A reminder that {amount} is due for {n} lesson(s) for {name}. Thank you!', { amount: plainMoney(x.outstanding), n: x.unpaid, name: st.name })]);
+  if (next) templates.push(['next', t('Next lesson reminder'), t("Reminder: {name}'s next lesson is on {date} at {time}.", { name: st.name, date: fmtDate(next.date), time: next.start })]);
+  if (x.last) templates.push(['grade', t('Latest grade'), t('Update: {name} scored {score} ({pct}) in "{title}".', { name: st.name, score: `${num(x.last.score)} / ${num(x.last.as.maxScore)}`, pct: pct(x.last.pct), title: x.last.as.title })]);
+  templates.push(['blank', t('Blank message'), '']);
+  openModal(`
+    <h2>${t('WhatsApp')} — ${esc(st.name)}</h2>
+    <div class="field"><label>${t('Send to')}</label>
+      <div class="seg" role="radiogroup">${nums.map(([k, v, l], i) => `<label><input type="radio" name="wa_to" value="${k}" ${i === 0 ? 'checked' : ''}><span>${l} · <b dir="ltr">${esc(v)}</b></span></label>`).join('')}</div></div>
+    <div class="field"><label for="wa-t">${t('Template')}</label>
+      <select id="wa-t" name="wa_tpl">${templates.map(([k, l], i) => `<option value="${k}" ${i === 0 ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+    <div class="field"><label for="wa-m">${t('Message')}</label><textarea dir="auto" id="wa-m" name="message" rows="4">${esc(templates[0][2])}</textarea></div>
+    <p class="hint">${t('Opens WhatsApp on your device with the message ready to send.')}</p>
+    ${modalActions(true, t('Open WhatsApp'))}`,
+    fd => {
+      const raw = fd.wa_to === 'parent' ? st.parentPhone : st.phone;
+      const link = waLink(raw, (fd.message || '').trim());
+      if (!link) { toast(t('That phone number does not look valid')); return false; }
+      window.open(link, '_blank', 'noopener');
+    });
+  const f = $('#modalForm');
+  const tpl = Object.fromEntries(templates.map(([k, , txt]) => [k, txt]));
+  f.wa_tpl.onchange = () => { f.message.value = tpl[f.wa_tpl.value] || ''; };
+}
+
 /* ---------- data import / export ---------- */
 function download(content, name, type) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -1252,6 +1302,7 @@ document.addEventListener('click', e => {
     case 'add-group': groupForm(); break;
     case 'edit-group': groupForm(group(id)); break;
     case 'add-assessment': assessmentForm(null, { type: el.dataset.type, groupId: el.dataset.group, studentId: el.dataset.student }); break;
+    case 'whatsapp': { const wst = student(id); if (wst) waForm(wst); break; }
     case 'edit-assessment': { const a = state.assessments.find(x => x.id === id); if (a) assessmentForm(a); break; }
     case 'payall': {
       const gid = el.dataset.group;
@@ -1291,6 +1342,7 @@ document.addEventListener('submit', e => {
   const fd = Object.fromEntries(new FormData(e.target));
   state.settings = {
     ...state.settings, teacherName: fd.teacherName.trim(), currency: fd.currency.trim() || 'EGP',
+    whatsappCode: String(fd.whatsappCode || '').replace(/\D/g, '') || '20',
     defaultDuration: Math.max(0.25, +fd.defaultDuration || 1), weekStart: +fd.weekStart, lang: fd.lang === 'ar' ? 'ar' : 'en'
   };
   commit(t('Preferences saved'));
